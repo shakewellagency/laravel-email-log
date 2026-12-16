@@ -33,7 +33,8 @@ package, its `config/sentemails.php` and its published views.
 
 Query the log through `Shakewell\EmailLog\Models\SentEmail`. `status` is one of `pending`, `sent`, `failed`,
 `delivered`, `bounced`, `complained`, `rejected`. A row left `pending` means the process died mid-send. A `failed`
-row with no `error` failed outside a queued job, or another `MessageSending` listener cancelled the send.
+row with no `error` failed outside a queued job, was caught by the job that sent it, or was cancelled by another
+`MessageSending` listener.
 
 ## SES delivery events
 

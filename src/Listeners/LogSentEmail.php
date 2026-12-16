@@ -11,13 +11,16 @@ use Symfony\Component\Mime\Email;
 use Throwable;
 
 /**
- * Writes a "pending" row before each send and settles it as "sent" or "failed". Bound as a singleton: a send is
- * synchronous, so the row in flight is simply the last one written.
+ * Writes a "pending" row before each send and settles it as "sent" or "failed". Bound as a singleton.
+ *
+ * Rows in flight are kept on a stack, not keyed by message: the transport clones the message, so MessageSent never
+ * carries the instance MessageSending saw. A send is synchronous, so the one that finishes is always the last one
+ * started, including a send made from inside another send's listener.
  */
 class LogSentEmail
 {
-    /** The row for the send in progress, until the transport accepts it or the send is given up on. */
-    private ?int $pending = null;
+    /** @var int[] Rows for sends that have started and not yet been accepted, oldest first. */
+    private array $pending = [];
 
     public function sending(MessageSending $event): void
     {
@@ -25,12 +28,9 @@ class LogSentEmail
             return;
         }
 
-        // A send that never reached MessageSent (see failed()) must not be settled by this one.
-        $this->failed();
-
         // A logging failure must never stop the email.
         try {
-            $this->pending = SentEmail::create(
+            $this->pending[] = SentEmail::create(
                 $this->attributes($event->message, $event->data) + ['status' => SentEmail::PENDING]
             )->id;
         } catch (Throwable $e) {
@@ -47,31 +47,33 @@ class LogSentEmail
         // The email has already been sent: a logging failure must not surface as a failed send.
         try {
             $message = $event->message;
-            $messageId = $message->getHeaders()->get('X-SES-Message-ID')?->getBodyAsString() ?? $event->sent->getMessageId();
-            $id = $this->pending;
-            $this->pending = null;
+            $sent = [
+                'message_id' => $message->getHeaders()->get('X-SES-Message-ID')?->getBodyAsString() ?? $event->sent->getMessageId(),
+                'status' => SentEmail::SENT,
+            ];
+            $id = array_pop($this->pending);
 
             // No pending row when writing it failed: record the email now instead.
-            SentEmail::updateOrCreate(['id' => $id], $this->attributes($message, $event->data) + [
-                'message_id' => $messageId,
-                'status' => SentEmail::SENT,
-            ]);
+            if ($id === null || ! SentEmail::whereKey($id)->update($sent)) {
+                SentEmail::create($this->attributes($message, $event->data) + $sent);
+            }
 
             // SES's Send and Delivery events can arrive before this row has its message id.
-            SentEmail::syncStatus($messageId);
+            SentEmail::syncStatus($sent['message_id']);
         } catch (Throwable $e) {
             report($e);
         }
     }
 
     /**
-     * Settles the send in progress as failed. Laravel has no "mail failed" event, so the service provider calls this
-     * when a queued job throws (with the error) and when the request or command ends (without one). A send that
-     * another MessageSending listener cancelled also ends up here, with no error.
+     * Settles every send still in flight as failed. Laravel has no "mail failed" event, so the service provider calls
+     * this at each boundary where no send can still be running: when a queued job throws (with the error), when one
+     * finishes, and when the request or command ends. A send that another MessageSending listener cancelled also
+     * ends up here, with no error.
      */
     public function failed(?Throwable $e = null): void
     {
-        if ($this->pending === null) {
+        if ($this->pending === []) {
             return;
         }
 
@@ -84,7 +86,7 @@ class LogSentEmail
             report($e);
         }
 
-        $this->pending = null;
+        $this->pending = [];
     }
 
     /**

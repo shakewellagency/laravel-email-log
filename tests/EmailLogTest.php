@@ -6,10 +6,13 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Contracts\Queue\Job;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Mail\Mailable;
+use Illuminate\Mail\Events\MessageSending;
 use Illuminate\Mail\Message;
 use Illuminate\Queue\Events\JobExceptionOccurred;
+use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Schema;
 use Orchestra\Testbench\TestCase;
@@ -88,6 +91,35 @@ class EmailLogTest extends TestCase
         $this->assertSame(['First' => 'failed', 'Second' => 'sent'], SentEmail::pluck('status', 'subject')->all());
         $this->assertStringContainsString('127.0.0.1', SentEmail::where('subject', 'First')->value('error'));
         $this->assertNull(SentEmail::where('subject', 'Second')->value('error'));
+    }
+
+    public function test_a_send_made_while_another_is_in_flight_settles_its_own_row(): void
+    {
+        $sentAdminCopy = false;
+        Event::listen(MessageSending::class, function (MessageSending $event) use (&$sentAdminCopy) {
+            if (! $sentAdminCopy) {
+                $sentAdminCopy = true;
+                Mail::raw('Copy', fn (Message $message) => $message->to('admin@example.com')->subject('Inner'));
+            }
+        });
+
+        Mail::raw('Body', fn (Message $message) => $message->to('jane@example.com')->subject('Outer'));
+
+        $this->assertSame(['Outer' => 'sent', 'Inner' => 'sent'], SentEmail::pluck('status', 'subject')->all());
+        $this->assertSame(['Outer' => 'Body', 'Inner' => 'Copy'], SentEmail::pluck('body', 'subject')->all());
+    }
+
+    public function test_a_send_a_job_gave_up_on_is_settled_when_the_job_finishes(): void
+    {
+        config(['mail.default' => 'smtp', 'mail.mailers.smtp.host' => '127.0.0.1', 'mail.mailers.smtp.port' => 1]);
+
+        try {
+            Mail::raw('Body', fn (Message $message) => $message->to('jane@example.com')->subject('Swallowed'));
+        } catch (TransportExceptionInterface) {
+        }
+        event(new JobProcessed('sync', $this->createStub(Job::class)));
+
+        $this->assertSame('failed', SentEmail::sole()->status);
     }
 
     public function test_rows_from_before_the_status_column_become_sent(): void
