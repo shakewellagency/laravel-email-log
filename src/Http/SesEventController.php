@@ -10,6 +10,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Shakewell\EmailLog\Models\SentEmail;
 use Shakewell\EmailLog\Models\SentEmailEvent;
 use Throwable;
 
@@ -95,5 +96,7 @@ class SesEventController
             'created_at' => $now,
             'updated_at' => $now,
         ]);
+
+        SentEmail::syncStatus($messageId);
     }
 }

@@ -6,6 +6,7 @@ use Aws\Sns\Message;
 use Aws\Sns\MessageValidator;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Orchestra\Testbench\TestCase;
 use Shakewell\EmailLog\EmailLogServiceProvider;
@@ -111,6 +112,33 @@ class SesEventsTest extends TestCase
 
         $this->assertSame(['b@example.com'], SentEmailEvent::where('event_type', 'Bounce')->sole()->recipients);
         $this->assertSame(['a@example.com', 'b@example.com'], SentEmailEvent::where('event_type', 'Send')->sole()->recipients);
+    }
+
+    public function test_the_email_status_follows_its_events_and_a_bounce_outranks_a_delivery(): void
+    {
+        $email = SentEmail::create(['body' => 'x', 'message_id' => 'ses-8', 'status' => 'sent']);
+        $event = fn (string $type) => $this->postSns($this->notification(['eventType' => $type, 'mail' => ['messageId' => 'ses-8'], lcfirst($type) => []]));
+
+        $event('Send');
+        $this->assertSame('sent', $email->refresh()->status);
+        $event('Delivery');
+        $this->assertSame('delivered', $email->refresh()->status);
+        $event('Bounce');
+        $this->assertSame('bounced', $email->refresh()->status);
+        $event('Delivery');
+        $event('Open');
+        $this->assertSame('bounced', $email->refresh()->status);
+    }
+
+    public function test_events_that_arrive_before_the_email_is_logged_still_set_its_status(): void
+    {
+        $this->postSns($this->notification(['eventType' => 'Delivery', 'mail' => ['messageId' => 'ses-9'], 'delivery' => []]));
+
+        Mail::raw('Body', function ($message) {
+            $message->to('jane@example.com')->getSymfonyMessage()->getHeaders()->addTextHeader('X-SES-Message-ID', 'ses-9');
+        });
+
+        $this->assertSame('delivered', SentEmail::sole()->status);
     }
 
     public function test_a_redelivered_notification_is_stored_once(): void
