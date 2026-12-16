@@ -3,9 +3,11 @@
 namespace Shakewell\EmailLog\Tests;
 
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Contracts\Queue\Job;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Mail\Mailable;
 use Illuminate\Mail\Message;
+use Illuminate\Queue\Events\JobExceptionOccurred;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
@@ -13,6 +15,7 @@ use Illuminate\Support\Facades\Schema;
 use Orchestra\Testbench\TestCase;
 use Shakewell\EmailLog\EmailLogServiceProvider;
 use Shakewell\EmailLog\Models\SentEmail;
+use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 
 class EmailLogTest extends TestCase
 {
@@ -46,6 +49,56 @@ class EmailLogTest extends TestCase
         $this->assertSame('Service request update', $email->subject);
         $this->assertSame('Body text', $email->body);
         $this->assertNotNull($email->message_id);
+        $this->assertSame('sent', $email->status);
+    }
+
+    public function test_a_send_the_transport_refuses_is_recorded_as_failed(): void
+    {
+        // Nothing listens on port 1, so the SMTP transport throws.
+        config(['mail.default' => 'smtp', 'mail.mailers.smtp.host' => '127.0.0.1', 'mail.mailers.smtp.port' => 1]);
+
+        try {
+            Mail::raw('Body', fn (Message $message) => $message->to('jane@example.com')->subject('Never arrives'));
+            $this->fail('The send should have thrown.');
+        } catch (TransportExceptionInterface) {
+        }
+
+        $this->assertSame('pending', SentEmail::sole()->status);
+
+        $this->app->terminate();
+
+        $email = SentEmail::sole();
+        $this->assertSame('failed', $email->status);
+        $this->assertSame('Never arrives', $email->subject);
+        $this->assertNull($email->message_id);
+    }
+
+    public function test_a_failed_queued_send_records_the_error_and_the_next_send_is_logged_on_its_own(): void
+    {
+        config(['mail.default' => 'smtp', 'mail.mailers.smtp.host' => '127.0.0.1', 'mail.mailers.smtp.port' => 1]);
+
+        try {
+            Mail::raw('Body', fn (Message $message) => $message->to('jane@example.com')->subject('First'));
+        } catch (TransportExceptionInterface $e) {
+            event(new JobExceptionOccurred('sync', $this->createStub(Job::class), $e));
+        }
+
+        Mail::mailer('array')->raw('Body', fn (Message $message) => $message->to('jane@example.com')->subject('Second'));
+
+        $this->assertSame(['First' => 'failed', 'Second' => 'sent'], SentEmail::pluck('status', 'subject')->all());
+        $this->assertStringContainsString('127.0.0.1', SentEmail::where('subject', 'First')->value('error'));
+        $this->assertNull(SentEmail::where('subject', 'Second')->value('error'));
+    }
+
+    public function test_rows_from_before_the_status_column_become_sent(): void
+    {
+        DB::table('sent_emails')->insert(['body' => 'old', 'status' => null]);
+        $migration = require __DIR__.'/../database/migrations/2026_12_16_000000_add_status_to_sent_emails_table.php';
+        $migration->down();
+
+        $migration->up();
+
+        $this->assertSame('sent', DB::table('sent_emails')->value('status'));
     }
 
     public function test_the_mailable_class_and_the_ses_message_id_are_recorded(): void

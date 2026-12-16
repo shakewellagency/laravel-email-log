@@ -4,7 +4,9 @@ Records every email a Laravel app sends in a `sent_emails` table: from, to, cc, 
 provider's message ID (SES's `X-SES-Message-ID` when sending through SES) and the Mailable or Notification class
 (Mailable class from Laravel 11; Laravel 10 only passes Notification classes).
 
-- Rows are written after the mail transport accepts the message, so only mail that actually went out is recorded.
+- A row is written as `pending` before each send, then becomes `sent`, or `failed` when the transport refuses it
+  (with the error in `error` when the send ran in a queued job). With SES events on, it moves on to `delivered`,
+  `bounced`, `complained` or `rejected`.
 - A logging failure is reported but never fails the send.
 - No UI, routes or attachment storage.
 
@@ -29,11 +31,13 @@ package, its `config/sentemails.php` and its published views.
 | `EMAIL_LOG_ENABLED` | `true` | Turn logging off. |
 | `EMAIL_LOG_RETENTION_DAYS` | none | Delete rows older than this when `php artisan model:prune` runs (schedule it daily). |
 
-Query the log through `Shakewell\EmailLog\Models\SentEmail`.
+Query the log through `Shakewell\EmailLog\Models\SentEmail`. `status` is one of `pending`, `sent`, `failed`,
+`delivered`, `bounced`, `complained`, `rejected`. A row left `pending` means the process died mid-send. A `failed`
+row with no `error` failed outside a queued job, or another `MessageSending` listener cancelled the send.
 
 ## SES delivery events
 
-Optional. Records what SES did with each email (Send, Delivery, Bounce, Complaint, Reject, DeliveryDelay,
+Optional. Records what SES did with each email (Send, Delivery, Bounce, Complaint, Reject, DeliveryDelay, Open, Click,
 Rendering Failure) in `sent_email_events`, joined to `sent_emails` on `message_id`:
 
 ```php

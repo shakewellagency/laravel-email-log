@@ -2,7 +2,9 @@
 
 namespace Shakewell\EmailLog;
 
+use Illuminate\Mail\Events\MessageSending;
 use Illuminate\Mail\Events\MessageSent;
+use Illuminate\Queue\Events\JobExceptionOccurred;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
@@ -14,11 +16,16 @@ class EmailLogServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->mergeConfigFrom(__DIR__.'/../config/email-log.php', 'email-log');
+        $this->app->singleton(LogSentEmail::class);
     }
 
     public function boot(): void
     {
+        Event::listen(MessageSending::class, [LogSentEmail::class, 'sending']);
         Event::listen(MessageSent::class, LogSentEmail::class);
+        // Settle a send the transport refused: with the error when a queued job throws, without it otherwise.
+        Event::listen(JobExceptionOccurred::class, fn (JobExceptionOccurred $event) => $this->app->make(LogSentEmail::class)->failed($event->exception));
+        $this->app->terminating(fn () => $this->app->make(LogSentEmail::class)->failed());
 
         $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
 
